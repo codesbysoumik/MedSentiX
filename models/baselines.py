@@ -448,9 +448,33 @@ def train_neural_classifier(
     epochs_without_improvement = 0
     history = {"train_loss": [], "val_accuracy": []}
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    # Separate from checkpoint_path (best val-accuracy weights only): this
+    # one is overwritten every epoch regardless of improvement, so a power
+    # cut / session loss can resume from the last completed epoch instead
+    # of losing everything since the last improvement.
+    resume_path = checkpoint_path.with_suffix(".resume.pt")
+    start_epoch = 0
     batch = input_ids = attention_mask = labels = loss = None
 
-    for epoch in range(epochs):
+    if resume_path.exists():
+        state = torch.load(resume_path, map_location=device)
+        model.load_state_dict(state["model"])
+        optimizer.load_state_dict(state["optimizer"])
+        if scheduler is not None and state.get("scheduler") is not None:
+            scheduler.load_state_dict(state["scheduler"])
+        if use_scaler and state.get("scaler") is not None:
+            scaler.load_state_dict(state["scaler"])
+        history = state["history"]
+        best_val_accuracy = state["best_val_accuracy"]
+        epochs_without_improvement = state["epochs_without_improvement"]
+        start_epoch = state["epoch"] + 1  # resume from the epoch *after* the last completed one
+        print(
+            f"[{model_name}] resuming from epoch {start_epoch + 1}/{epochs} "
+            f"(best_val_accuracy so far: {best_val_accuracy:.4f})",
+            flush=True,
+        )
+
+    for epoch in range(start_epoch, epochs):
         model.train()
         loss_sum = torch.zeros((), device=device)  # stays on GPU — no per-step sync
         batch_count = 0
@@ -504,10 +528,28 @@ def train_neural_classifier(
             torch.save(model.state_dict(), checkpoint_path)
         else:
             epochs_without_improvement += 1
-            if epochs_without_improvement >= EARLY_STOPPING_PATIENCE:
-                print(f"[{model_name}] early stopping at epoch {epoch + 1} (patience={EARLY_STOPPING_PATIENCE})", flush=True)
-                break
 
+        # Saved every epoch regardless of improvement — the resume point,
+        # separate from checkpoint_path (best weights only).
+        torch.save(
+            {
+                "model": model.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "scheduler": scheduler.state_dict() if scheduler is not None else None,
+                "scaler": scaler.state_dict() if use_scaler else None,
+                "history": history,
+                "best_val_accuracy": best_val_accuracy,
+                "epochs_without_improvement": epochs_without_improvement,
+                "epoch": epoch,
+            },
+            resume_path,
+        )
+
+        if epochs_without_improvement >= EARLY_STOPPING_PATIENCE:
+            print(f"[{model_name}] early stopping at epoch {epoch + 1} (patience={EARLY_STOPPING_PATIENCE})", flush=True)
+            break
+
+    resume_path.unlink(missing_ok=True)  # training finished — no longer needed for resume
     model.load_state_dict(torch.load(checkpoint_path, map_location=device))
     test_metrics, y_true, y_pred = evaluate_neural_model(model, test_loader, device)
     save_confusion_matrix(y_true, y_pred, model_name, project_root)
